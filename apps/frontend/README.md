@@ -72,4 +72,6 @@ Login redirects to the backend's `/auth/google`. After Google authenticates, the
 
 From there, `store/auth.store.ts` decodes the access token for `userId`, `email`, and `isAuthority`, while coordinator and mentor status — which live in join tables and can't ride on the token — come from `/auth/me` through `features/auth/hooks/use-current-user.ts`.
 
-The axios request interceptor in `services/http/client.ts` attaches the bearer token to every call. Note that it does **not** yet refresh expired tokens: the refresh token is stored but `/auth/refresh` is never called, so a session ends when the 15-minute access token expires.
+The axios request interceptor in `services/http/client.ts` attaches the bearer token to every call. When an authenticated call gets a 401, the response interceptor trades the refresh token for a new access token at `/auth/refresh` and retries the call once. Requests that fail together share one refresh call. If the server rejects the refresh token (expired or revoked), the tokens are cleared and the user is sent to `/login`. On load, a stored refresh token that has already expired starts the app logged out.
+
+`/auth/refresh` doesn't issue a new refresh token, so a session still ends when the one from login expires (5 hours), even for an active user.

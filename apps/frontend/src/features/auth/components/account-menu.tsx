@@ -27,8 +27,10 @@ export function AccountMenu() {
     try {
       await logout();
     } catch (error) {
-      // Best effort: an already-expired token can't be revoked, and either way
-      // the local session ends below.
+      // An expired access token is refreshed and the logout retried by the HTTP
+      // client, so this only fails when the refresh token is dead too (nothing
+      // left to revoke) or the backend is unreachable. Either way the local
+      // session ends below.
       console.warn('Server-side logout failed; tokens were not revoked', error);
     }
     tokenStorage.clearTokens();

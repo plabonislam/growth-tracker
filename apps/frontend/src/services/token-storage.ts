@@ -9,6 +9,10 @@ export const tokenStorage = {
     localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
     localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
   },
+  /** `/auth/refresh` returns only a new access token; the refresh token stays. */
+  setAccessToken: (accessToken: string): void => {
+    localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
+  },
   clearTokens: (): void => {
     localStorage.removeItem(ACCESS_TOKEN_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);

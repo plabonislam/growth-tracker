@@ -1,4 +1,12 @@
-import { Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import {
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type {
   CreateModule,
@@ -44,11 +52,23 @@ export class CourseModulesController {
     return this.courseModulesService.create(topicId, dto, caller);
   }
 
+  // Must be declared before `update`: Express matches routes in declaration
+  // order, and `modules/:id` would otherwise capture the literal `reorder`.
+  @Patch('topics/:topicId/modules/reorder')
+  @ApiOperation({ summary: 'Reorder modules (Mentor / Authority)' })
+  reorder(
+    @Param('topicId') topicId: string,
+    @ZodBody(ReorderModulesSchema) dto: ReorderModules,
+    @CurrentUser() caller: CallerUser,
+  ) {
+    return this.courseModulesService.reorder(topicId, dto, caller);
+  }
+
   @Patch('topics/:topicId/modules/:id')
   @ApiOperation({ summary: 'Update a module (Mentor / Authority)' })
   update(
     @Param('topicId') _topicId: string,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @ZodBody(UpdateModuleSchema) dto: UpdateModule,
     @CurrentUser() caller: CallerUser,
   ) {
@@ -59,16 +79,6 @@ export class CourseModulesController {
   @ApiOperation({ summary: 'Delete a module (Mentor / Authority)' })
   delete(@Param('id') id: string, @CurrentUser() caller: CallerUser) {
     return this.courseModulesService.delete(id, caller);
-  }
-
-  @Patch('topics/:topicId/modules/reorder')
-  @ApiOperation({ summary: 'Reorder modules (Mentor / Authority)' })
-  reorder(
-    @Param('topicId') topicId: string,
-    @ZodBody(ReorderModulesSchema) dto: ReorderModules,
-    @CurrentUser() caller: CallerUser,
-  ) {
-    return this.courseModulesService.reorder(topicId, dto, caller);
   }
 
   @Post('modules/:id/resources')

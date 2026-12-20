@@ -14,12 +14,18 @@ import {
   type EnrollTopic,
 } from 'shared';
 
-import { EnrollmentsRepository } from './enrollments.repository';
+import { EnrollmentsRepository, type Executor } from './enrollments.repository';
 
 interface Caller {
   userId: string;
   isAuthority: boolean;
 }
+
+type Ineligibility =
+  | 'topic_missing'
+  | 'topic_closed'
+  | 'not_active_member'
+  | 'busy_elsewhere';
 
 @Injectable()
 export class EnrollmentsService {
@@ -28,11 +34,8 @@ export class EnrollmentsService {
   constructor(private readonly repo: EnrollmentsRepository) {}
 
   /**
-   * A learner's request to join a topic. Four things have to hold before the
-   * mentor is asked: the topic is published, the learner belongs to the club it
-   * sits in, they are not already mid-request or enrolled here, and they are
-   * not part-way through another topic — one they have finished every module
-   * of, or one in a club they are on break from, doesn't count.
+   * A learner's request to join a topic. They must not already be mid-request
+   * or enrolled here, and must be eligible (see `findIneligibility`).
    */
   async applyToTopic(topicId: string, dto: EnrollTopic, caller: Caller) {
     this.logger.log(
@@ -40,25 +43,6 @@ export class EnrollmentsService {
     );
 
     try {
-      const topic = await this.repo.findTopicById(topicId);
-      if (!topic || topic.archived)
-        throw new NotFoundException('Topic not found');
-      if (topic.status !== TopicStatus.published) {
-        throw new BadRequestException(
-          'This topic is not open for enrollment yet',
-        );
-      }
-
-      const membership = await this.repo.findClubMembership(
-        topic.clubId,
-        caller.userId,
-      );
-      if (membership?.status !== MembershipStatus.active) {
-        throw new BadRequestException(
-          'Join this club before enrolling in its topics',
-        );
-      }
-
       const existing = await this.repo.findEnrollment(topicId, caller.userId);
       if (existing) {
         throw new ConflictException(
@@ -68,16 +52,23 @@ export class EnrollmentsService {
         );
       }
 
-      const elsewhere = await this.repo.findBlockingEnrollmentElsewhere(
-        topicId,
-        caller.userId,
-      );
-      if (elsewhere) {
-        throw new BadRequestException(
-          // Finishing is the only way out of this — there is no endpoint for
-          // leaving a topic, so the message doesn't offer one.
-          'Finish every module of your current topic before enrolling in another',
-        );
+      switch (await this.findIneligibility(topicId, caller.userId)) {
+        case 'topic_missing':
+          throw new NotFoundException('Topic not found');
+        case 'topic_closed':
+          throw new BadRequestException(
+            'This topic is not open for enrollment yet',
+          );
+        case 'not_active_member':
+          throw new BadRequestException(
+            'Join this club before enrolling in its topics',
+          );
+        case 'busy_elsewhere':
+          throw new BadRequestException(
+            // Finishing is the only way out of this — there is no endpoint for
+            // leaving a topic, so the message doesn't offer one.
+            'Finish every module of your current topic before enrolling in another',
+          );
       }
 
       const enrollment = await this.repo.insertEnrollment(
@@ -105,8 +96,13 @@ export class EnrollmentsService {
   }
 
   /**
-   * The mentor's decision on a request. Only the topic's own mentor — or an
-   * authority — makes it, and only while it is still pending.
+   * A reviewer's decision on a request: the topic's mentor, its club's
+   * coordinator, or an authority makes it, and only while it is still pending.
+   *
+   * Approving re-checks eligibility, since the learner's circumstances may
+   * have changed since they applied: another approval may have landed, their
+   * membership may have lapsed, or the topic may have closed. Rejecting never
+   * needs to.
    */
   async decideTopicEnrollment(
     topicId: string,
@@ -121,24 +117,11 @@ export class EnrollmentsService {
     try {
       await this.assertMayDecide(topicId, caller);
 
-      const status =
+      const updated =
         dto.action === 'approve'
-          ? EnrollmentStatus.approved
-          : EnrollmentStatus.rejected;
-
-      const updated = await this.repo.decidePendingEnrollment(
-        topicId,
-        userId,
-        status,
-      );
-
-      if (!updated) {
-        // Nothing was pending. Either the request never existed, or another
-        // reviewer settled it between this call and the update.
-        const existing = await this.repo.findEnrollment(topicId, userId);
-        if (!existing) throw new NotFoundException('Enrollment not found');
-        throw new ConflictException('This request has already been decided');
-      }
+          ? await this.approve(topicId, userId)
+          : await this.settle(topicId, userId, EnrollmentStatus.rejected);
+      const status = updated.status;
 
       this.logger.log(
         `decideTopicEnrollment() succeeded topicId=${topicId} userId=${userId} -> ${status}`,
@@ -191,6 +174,105 @@ export class EnrollmentsService {
       })),
       total,
     };
+  }
+
+  /**
+   * Runs under a per-learner lock, so two approvals for the same learner into
+   * different topics are checked one after the other: the second sees the
+   * first and is refused.
+   */
+  private approve(topicId: string, userId: string) {
+    return this.repo.transaction(async (tx) => {
+      await this.repo.lockLearnerForApproval(tx, userId);
+
+      // A missing or settled request is reported as such before eligibility,
+      // which would otherwise describe a request there is nothing left to do
+      // about.
+      const existing = await this.repo.findEnrollment(topicId, userId, tx);
+      if (!existing) throw new NotFoundException('Enrollment not found');
+      if (existing.status !== EnrollmentStatus.pending) {
+        throw new ConflictException('This request has already been decided');
+      }
+
+      switch (await this.findIneligibility(topicId, userId, tx)) {
+        case 'topic_missing':
+        case 'topic_closed':
+          throw new BadRequestException(
+            'This topic is no longer open for enrollment',
+          );
+        case 'not_active_member':
+          throw new BadRequestException(
+            'This learner is no longer an active member of the topic’s club',
+          );
+        case 'busy_elsewhere':
+          throw new BadRequestException(
+            'This learner is already working through another topic',
+          );
+      }
+
+      return this.settle(topicId, userId, EnrollmentStatus.approved, tx);
+    });
+  }
+
+  private async settle(
+    topicId: string,
+    userId: string,
+    status: EnrollmentStatus,
+    tx?: Executor,
+  ) {
+    const updated = await this.repo.decidePendingEnrollment(
+      topicId,
+      userId,
+      status,
+      tx,
+    );
+    if (updated) return updated;
+
+    // Nothing was pending. Either the request never existed, or another
+    // reviewer settled it between this call and the update.
+    const existing = await this.repo.findEnrollment(topicId, userId, tx);
+    if (!existing) throw new NotFoundException('Enrollment not found');
+    throw new ConflictException('This request has already been decided');
+  }
+
+  /**
+   * Why this learner may not hold an approved enrollment in this topic, or
+   * `null` if they may. Applying and approving both ask, so a request that was
+   * fine when made is refused if things have changed by the time it is
+   * decided. The learner may not if:
+   *
+   * - the topic is gone, archived, or not published;
+   * - their membership in its club is anything but `active`;
+   * - they are part-way through another topic. One they have finished every
+   *   module of, or one in a club they are on break from, doesn't count (see
+   *   `findBlockingEnrollmentElsewhere`).
+   */
+  private async findIneligibility(
+    topicId: string,
+    userId: string,
+    tx?: Executor,
+  ): Promise<Ineligibility | null> {
+    const topic = await this.repo.findTopicById(topicId, tx);
+    if (!topic || topic.archived) return 'topic_missing';
+    if (topic.status !== TopicStatus.published) return 'topic_closed';
+
+    const membership = await this.repo.findClubMembership(
+      topic.clubId,
+      userId,
+      tx,
+    );
+    if (membership?.status !== MembershipStatus.active) {
+      return 'not_active_member';
+    }
+
+    const elsewhere = await this.repo.findBlockingEnrollmentElsewhere(
+      topicId,
+      userId,
+      tx,
+    );
+    if (elsewhere) return 'busy_elsewhere';
+
+    return null;
   }
 
   /**

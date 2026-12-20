@@ -20,7 +20,12 @@ const mockRepo = {
   findClubCoordinatorMatch: jest.fn(),
   findPendingEnrollments: jest.fn(),
   countPendingEnrollments: jest.fn(),
+  lockLearnerForApproval: jest.fn(),
+  transaction: jest.fn(),
 };
+
+/** Stands in for the transaction handle the repository passes to `work`. */
+const tx = { kind: 'tx' };
 
 const learner = { userId: 'uid-learner', isAuthority: false };
 const mentor = { userId: 'uid-mentor', isAuthority: false };
@@ -57,7 +62,11 @@ describe('EnrollmentsService', () => {
   let service: EnrollmentsService;
 
   beforeEach(async () => {
-    jest.clearAllMocks();
+    // Reset rather than clear, so no test inherits another's resolved values.
+    jest.resetAllMocks();
+    mockRepo.transaction.mockImplementation(
+      (work: (handle: typeof tx) => Promise<unknown>) => work(tx),
+    );
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EnrollmentsService,
@@ -168,32 +177,130 @@ describe('EnrollmentsService', () => {
   });
 
   describe('decideTopicEnrollment', () => {
-    it('approves a pending request when the caller is the topic’s mentor', async () => {
+    /** A pending request the learner is still eligible for, and its mentor. */
+    const givenApprovable = () => {
       mockRepo.findTopicMentor.mockResolvedValue({
         topicId: 'topic-1',
         userId: 'uid-mentor',
       });
+      mockRepo.findEnrollment.mockResolvedValue(enrollment);
+      mockRepo.findTopicById.mockResolvedValue(topic);
+      mockRepo.findClubMembership.mockResolvedValue(activeMembership);
+      mockRepo.findBlockingEnrollmentElsewhere.mockResolvedValue(null);
       mockRepo.decidePendingEnrollment.mockResolvedValue({
         ...enrollment,
         status: 'approved',
       });
+    };
 
-      const result = await service.decideTopicEnrollment(
+    const approveAsMentor = () =>
+      service.decideTopicEnrollment(
         'topic-1',
         'uid-learner',
         { action: 'approve' },
         mentor,
       );
 
+    it('approves a pending request when the caller is the topic’s mentor', async () => {
+      givenApprovable();
+
+      const result = await approveAsMentor();
+
       expect(mockRepo.decidePendingEnrollment).toHaveBeenCalledWith(
         'topic-1',
         'uid-learner',
         'approved',
+        tx,
       );
       expect(result.status).toBe('approved');
     });
 
-    it('rejects a pending request', async () => {
+    it('takes the learner’s approval lock before checking eligibility, in one transaction', async () => {
+      givenApprovable();
+
+      await approveAsMentor();
+
+      expect(mockRepo.transaction).toHaveBeenCalledTimes(1);
+      expect(mockRepo.lockLearnerForApproval).toHaveBeenCalledWith(
+        tx,
+        'uid-learner',
+      );
+      expect(mockRepo.findBlockingEnrollmentElsewhere).toHaveBeenCalledWith(
+        'topic-1',
+        'uid-learner',
+        tx,
+      );
+      expect(
+        mockRepo.lockLearnerForApproval.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        mockRepo.findBlockingEnrollmentElsewhere.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('throws 400 when the learner was approved into another topic after applying', async () => {
+      givenApprovable();
+      mockRepo.findBlockingEnrollmentElsewhere.mockResolvedValue({
+        ...enrollment,
+        topicId: 'topic-2',
+        status: 'approved',
+      });
+
+      await expect(approveAsMentor()).rejects.toThrow(
+        new BadRequestException(
+          'This learner is already working through another topic',
+        ),
+      );
+      expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
+    });
+
+    it.each(['on_break', 'dropped_out'])(
+      'throws 400 when the learner’s club membership has become %s',
+      async (membershipStatus) => {
+        givenApprovable();
+        mockRepo.findClubMembership.mockResolvedValue({
+          ...activeMembership,
+          status: membershipStatus,
+        });
+
+        await expect(approveAsMentor()).rejects.toThrow(BadRequestException);
+        expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['moved back to draft', { status: 'draft' }],
+      ['archived', { archived: true }],
+    ])('throws 400 when the topic was %s', async (_, change) => {
+      givenApprovable();
+      mockRepo.findTopicById.mockResolvedValue({ ...topic, ...change });
+
+      await expect(approveAsMentor()).rejects.toThrow(
+        new BadRequestException('This topic is no longer open for enrollment'),
+      );
+      expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('throws 404 when no request exists to approve', async () => {
+      givenApprovable();
+      mockRepo.findEnrollment.mockResolvedValue(null);
+
+      await expect(approveAsMentor()).rejects.toThrow(NotFoundException);
+      expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('throws 409, not an eligibility error, when approving a request already decided', async () => {
+      givenApprovable();
+      mockRepo.findEnrollment.mockResolvedValue({
+        ...enrollment,
+        status: 'rejected',
+      });
+      mockRepo.findClubMembership.mockResolvedValue(null);
+
+      await expect(approveAsMentor()).rejects.toThrow(ConflictException);
+      expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('rejects a pending request without re-checking eligibility', async () => {
       mockRepo.findTopicMentor.mockResolvedValue({ topicId: 'topic-1' });
       mockRepo.decidePendingEnrollment.mockResolvedValue({
         ...enrollment,
@@ -211,15 +318,15 @@ describe('EnrollmentsService', () => {
         'topic-1',
         'uid-learner',
         'rejected',
+        undefined,
       );
+      expect(mockRepo.transaction).not.toHaveBeenCalled();
+      expect(mockRepo.findBlockingEnrollmentElsewhere).not.toHaveBeenCalled();
       expect(result.status).toBe('rejected');
     });
 
     it('lets an authority decide without a mentor assignment', async () => {
-      mockRepo.decidePendingEnrollment.mockResolvedValue({
-        ...enrollment,
-        status: 'approved',
-      });
+      givenApprovable();
 
       await service.decideTopicEnrollment(
         'topic-1',
@@ -233,13 +340,9 @@ describe('EnrollmentsService', () => {
     });
 
     it('lets the club’s coordinator decide a topic they do not mentor', async () => {
+      givenApprovable();
       mockRepo.findTopicMentor.mockResolvedValue(null);
-      mockRepo.findTopicById.mockResolvedValue(topic);
       mockRepo.findClubCoordinatorMatch.mockResolvedValue({ id: 'club-1' });
-      mockRepo.decidePendingEnrollment.mockResolvedValue({
-        ...enrollment,
-        status: 'approved',
-      });
 
       const result = await service.decideTopicEnrollment(
         'topic-1',
@@ -271,7 +374,7 @@ describe('EnrollmentsService', () => {
       expect(mockRepo.decidePendingEnrollment).not.toHaveBeenCalled();
     });
 
-    it('throws 404 when no request exists to decide', async () => {
+    it('throws 404 when no request exists to reject', async () => {
       mockRepo.findTopicMentor.mockResolvedValue({ topicId: 'topic-1' });
       mockRepo.decidePendingEnrollment.mockResolvedValue(null);
       mockRepo.findEnrollment.mockResolvedValue(null);
@@ -280,7 +383,7 @@ describe('EnrollmentsService', () => {
         service.decideTopicEnrollment(
           'topic-1',
           'uid-learner',
-          { action: 'approve' },
+          { action: 'reject' },
           mentor,
         ),
       ).rejects.toThrow(NotFoundException);

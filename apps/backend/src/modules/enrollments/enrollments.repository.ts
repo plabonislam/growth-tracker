@@ -30,6 +30,11 @@ import {
 } from '../../core/database/schema/topics.schema';
 import { usersTable } from '../../core/database/schema/users.schema';
 
+type Db = DatabaseService['db'];
+
+/** The pool, or a transaction opened on it: anything a query can run on. */
+export type Executor = Db | Parameters<Parameters<Db['transaction']>[0]>[0];
+
 /**
  * Enrollment reads and writes. The tables it touches belong to other modules,
  * which it queries directly rather than importing them — an enrollment is a
@@ -40,8 +45,24 @@ import { usersTable } from '../../core/database/schema/users.schema';
 export class EnrollmentsRepository {
   constructor(private readonly db: DatabaseService) {}
 
-  async findTopicById(topicId: string) {
-    const [row] = await this.db.db
+  transaction<T>(work: (tx: Executor) => Promise<T>) {
+    return this.db.db.transaction(work);
+  }
+
+  /**
+   * Holds, until the transaction ends, a lock that every approval for this
+   * learner takes first. Two reviewers approving the same learner into two
+   * different topics would otherwise each check for the other's approval
+   * before either had committed, and both succeed.
+   */
+  async lockLearnerForApproval(tx: Executor, userId: string) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`enrollment-approval:${userId}`}))`,
+    );
+  }
+
+  async findTopicById(topicId: string, executor: Executor = this.db.db) {
+    const [row] = await executor
       .select()
       .from(topicsTable)
       .where(eq(topicsTable.id, topicId));
@@ -49,8 +70,12 @@ export class EnrollmentsRepository {
   }
 
   /** The caller's membership in the topic's parent club, whatever its state. */
-  async findClubMembership(clubId: string, userId: string) {
-    const [row] = await this.db.db
+  async findClubMembership(
+    clubId: string,
+    userId: string,
+    executor: Executor = this.db.db,
+  ) {
+    const [row] = await executor
       .select()
       .from(clubMembershipsTable)
       .where(
@@ -62,8 +87,12 @@ export class EnrollmentsRepository {
     return row ?? null;
   }
 
-  async findEnrollment(topicId: string, userId: string) {
-    const [row] = await this.db.db
+  async findEnrollment(
+    topicId: string,
+    userId: string,
+    executor: Executor = this.db.db,
+  ) {
+    const [row] = await executor
       .select()
       .from(topicEnrollmentsTable)
       .where(
@@ -90,8 +119,12 @@ export class EnrollmentsRepository {
    *   while the membership is anything but `active`, so it can't be the reason
    *   they're refused a topic in a club they *are* active in.
    */
-  async findBlockingEnrollmentElsewhere(topicId: string, userId: string) {
-    const unfinishedModule = this.db.db
+  async findBlockingEnrollmentElsewhere(
+    topicId: string,
+    userId: string,
+    executor: Executor = this.db.db,
+  ) {
+    const unfinishedModule = executor
       .select({ one: sql`1` })
       .from(courseModulesTable)
       .leftJoin(
@@ -113,7 +146,7 @@ export class EnrollmentsRepository {
         ),
       );
 
-    const [row] = await this.db.db
+    const [row] = await executor
       .select({ enrollment: topicEnrollmentsTable })
       .from(topicEnrollmentsTable)
       .innerJoin(topicsTable, eq(topicsTable.id, topicEnrollmentsTable.topicId))
@@ -168,8 +201,9 @@ export class EnrollmentsRepository {
     topicId: string,
     userId: string,
     status: EnrollmentStatus,
+    executor: Executor = this.db.db,
   ) {
-    const rows = await this.db.db
+    const rows = await executor
       .update(topicEnrollmentsTable)
       .set({ status })
       .where(
